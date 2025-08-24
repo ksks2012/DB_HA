@@ -1,4 +1,3 @@
-
 apiVersion: "acid.zalan.do/v1"
 kind: postgresql
 metadata:
@@ -15,8 +14,15 @@ spec:
     appdb: appuser
   postgresql:
     version: "15"
+    parameters:
+      unix_socket_directories: '/var/run/postgresql'
   patroni:
     initdb:
       encoding: "UTF8"
+      data-checksums: "true"
     pg_hba:
+      - local all all trust
+      - host all all 127.0.0.1/32 trust
+      - host all all ::1/128 trust
       - host all all 0.0.0.0/0 md5
+      - host all all ::/0 md5
