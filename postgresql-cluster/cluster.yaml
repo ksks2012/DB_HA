@@ -1,0 +1,22 @@
+
+apiVersion: "acid.zalan.do/v1"
+kind: postgresql
+metadata:
+  name: ha-pg-cluster
+spec:
+  teamId: "ha-team"
+  volume:
+    size: 10Gi
+  numberOfInstances: 3
+  users:
+    appuser:
+      - superuser
+  databases:
+    appdb: appuser
+  postgresql:
+    version: "15"
+  patroni:
+    initdb:
+      encoding: "UTF8"
+    pg_hba:
+      - host all all 0.0.0.0/0 md5
