@@ -96,7 +96,23 @@ The cluster is configured with the following specifications:
 - **Database**: appdb
 - **User**: appuser (with superuser privileges)
 - **Encoding**: UTF8
-- **Connection**: md5 authentication for all connections
+- **Data Checksums**: Enabled for data integrity
+- **Socket Directory**: `/var/run/postgresql` for local connections
+- **Authentication**: 
+  - Local connections: trust (for Patroni)
+  - Network connections: md5
+  - Replication connections: md5
+
+### Updated pg_hba Configuration
+
+The cluster uses a secure pg_hba configuration:
+```
+- local all all trust                    # Local socket connections
+- host all all 0.0.0.0/0 md5            # IPv4 network connections  
+- host all all ::/0 md5                  # IPv6 network connections
+- host replication standby 0.0.0.0/0 md5 # IPv4 replication
+- host replication standby ::/0 md5      # IPv6 replication
+```
 
 ## Services
 
@@ -191,6 +207,38 @@ kubectl exec ha-pg-cluster-0 -- psql -U postgres -c "SELECT * FROM pg_stat_repli
 kubectl exec ha-pg-cluster-1 -- psql -U postgres -c "SELECT EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp())) AS lag_seconds;"
 ```
 
+## Failover Testing
+
+### Automated Failover Runbook
+
+The repository includes a comprehensive failover testing script (`failover-runbook.sh`) that:
+
+1. **Checks initial cluster status** - Verifies all nodes are healthy
+2. **Identifies current leader** - Determines which pod is the primary
+3. **Tests connectivity** - Ensures applications can connect before failover
+4. **Simulates failure** - Gracefully deletes the leader pod
+5. **Monitors failover** - Waits for automatic leader election
+6. **Verifies recovery** - Confirms new leader is elected and accessible
+7. **Tests replication** - Checks that streaming replication is working
+8. **Validates cluster health** - Ensures all pods are running
+
+### Running the Failover Test
+
+```bash
+# Make the script executable
+chmod +x failover-runbook.sh
+
+# Run the failover test
+./failover-runbook.sh
+```
+
+### Expected Failover Behavior
+
+- **Detection Time**: ~5-10 seconds to detect leader failure
+- **Election Time**: ~15-30 seconds for new leader election
+- **Total Downtime**: Typically <45 seconds for automatic failover
+- **Data Loss**: Zero data loss (synchronous replication by default)
+
 ## Backup and Recovery
 
 ### Logical Backups
@@ -207,26 +255,126 @@ The cluster supports point-in-time recovery using WAL-E or WAL-G when configured
 
 ## Troubleshooting
 
+## Troubleshooting
+
 ### Common Issues
 
-1. **Pods not starting**: Check resource availability and storage class
-2. **Connection issues**: Verify service names and network policies
-3. **Replication lag**: Check network connectivity between nodes
+1. **Cluster initialization failures**
+   - **Symptoms**: Pods in `CrashLoopBackOff` state, "Failed to bootstrap cluster" errors
+   - **Cause**: Incorrect pg_hba.conf configuration preventing local connections
+   - **Solution**: Ensure `local all all trust` is included in pg_hba configuration
 
-### Useful Commands
+2. **Connection refused errors**
+   - **Symptoms**: Applications cannot connect to database
+   - **Cause**: Service not ready or incorrect connection parameters
+   - **Solution**: Check service endpoints and ensure pods are in Running state
+
+3. **Replication lag issues**
+   - **Symptoms**: High lag values in `patronictl list` output
+   - **Cause**: Network connectivity or resource constraints
+   - **Solution**: Check network policies and resource allocation
+
+4. **Split-brain scenarios**
+   - **Symptoms**: Multiple leaders or no leader elected
+   - **Cause**: Network partitions or DCS connectivity issues
+   - **Solution**: Check Kubernetes API connectivity and restart affected pods
+
+### Diagnostic Commands
 
 ```bash
-# Check operator logs
-kubectl logs -l name=postgres-operator
+# Check overall cluster status
+kubectl get postgresql ha-pg-cluster
 
-# Check cluster events
-kubectl get events --field-selector involvedObject.name=ha-pg-cluster
+# Check individual pod logs
+kubectl logs ha-pg-cluster-0
 
+# Check Patroni cluster status from any pod
+kubectl exec ha-pg-cluster-0 -- patronictl list
+
+# Check replication status
+kubectl exec ha-pg-cluster-0 -- psql -U postgres -c "SELECT * FROM pg_stat_replication;"
+
+# Check if services are responding
+kubectl run debug-pod --image=postgres:15 --rm -i --restart=Never -- psql -h ha-pg-cluster -U appuser -d appdb -c "SELECT version();"
+
+# Monitor cluster events
+kubectl get events --field-selector involvedObject.name=ha-pg-cluster --sort-by='.lastTimestamp'
+```
+
+### Performance Monitoring
+
+```bash
 # Check pod resources
 kubectl top pods -l cluster-name=ha-pg-cluster
 
 # Check persistent volumes
 kubectl get pv,pvc -l cluster-name=ha-pg-cluster
+
+# Monitor replication lag
+kubectl exec ha-pg-cluster-1 -- psql -U postgres -c "SELECT EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp())) AS lag_seconds;"
+```
+
+### Emergency Procedures
+
+#### Manual Failover
+```bash
+# Force failover to specific node
+kubectl exec ha-pg-cluster-1 -- patronictl failover --candidate ha-pg-cluster-1 --force
+
+# Restart specific node
+kubectl exec ha-pg-cluster-0 -- patronictl restart ha-pg-cluster-0 --force
+```
+
+#### Cluster Recovery
+```bash
+# If cluster is completely down, reinitialize from backup
+kubectl exec ha-pg-cluster-0 -- patronictl reinit ha-pg-cluster-0 --force
+```
+
+## Complete Cluster Rebuild
+
+If you need to completely delete and recreate the cluster (e.g., for testing or after major configuration changes):
+
+### Step 1: Delete All Resources
+```bash
+# Delete the PostgreSQL cluster
+kubectl delete postgresql ha-pg-cluster
+
+# Force delete pods if they're stuck
+kubectl delete pods -l cluster-name=ha-pg-cluster --force --grace-period=0
+
+# Delete persistent volume claims (WARNING: This will delete all data)
+kubectl delete pvc pgdata-ha-pg-cluster-0 pgdata-ha-pg-cluster-1 pgdata-ha-pg-cluster-2
+
+# Delete services
+kubectl delete services -l cluster-name=ha-pg-cluster
+
+# Delete secrets
+kubectl delete secrets -l cluster-name=ha-pg-cluster
+```
+
+### Step 2: Verify Clean State
+```bash
+# Ensure no resources remain
+kubectl get pods,pvc,svc,secrets -l cluster-name=ha-pg-cluster
+```
+
+### Step 3: Recreate Cluster
+```bash
+# Apply the configuration
+kubectl apply -f cluster.yaml
+
+# Monitor the recreation process
+kubectl get pods -l cluster-name=ha-pg-cluster -w
+```
+
+### Step 4: Verify Cluster Health
+```bash
+# Check cluster status (wait for all replicas to be streaming)
+kubectl exec ha-pg-cluster-0 -- patronictl list
+
+# Test connectivity
+kubectl run test-connection --image=postgres:15 --rm -i --restart=Never -- psql -h ha-pg-cluster -U appuser -d appdb -c "SELECT version();"
 ```
 
 ## Security Considerations
